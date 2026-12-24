@@ -369,10 +369,16 @@ function migrate(d){
   return d;
 }
 function save(){
-  try{ localStorage.setItem(KEY, JSON.stringify(db)); if(typeof bkTouch==='function') bkTouch(); }
+  try{ storeDb(); bkTouch(); }
   catch(e){ alert('Nepodařilo se uložit data: '+e.message); }
 }
-db = load();
+let dbRaw = null;   // what this tab last read or wrote; another tab may have stored newer data
+function storeDb(){ const raw=JSON.stringify(db); localStorage.setItem(KEY, raw); dbRaw=raw; }
+function adoptStored(){
+  const raw=localStorage.getItem(KEY); if(!raw || raw===dbRaw) return false;
+  try{ db=migrate(JSON.parse(raw)); dbRaw=raw; return true; }catch(e){ return false; }
+}
+db = load(); dbRaw = localStorage.getItem(KEY);
 if(navigator.storage && navigator.storage.persist){ navigator.storage.persist().catch(()=>{}); }
 
 /* ---------- Utils ---------- */
@@ -1355,7 +1361,7 @@ function undoWeek(){
   db.sessions=db.sessions.filter(s=>!gone(s)); state.lastWeek=null; save(); toast(`Vráceno, odebráno ${n}`); route();
 }
 
-/* ---------- Backup: share sheet + automatic copy in a private GitHub repo ----------
+/* ---------- Backup to a file, GitHub access ----------
    The token stays in this device (own storage key, never in the backup file). */
 const BK='mezo-zaloha';
 const bk = () => { try{ return JSON.parse(localStorage.getItem(BK))||{}; }catch(e){ return {}; } };
@@ -1371,60 +1377,174 @@ async function shareBackup(){
 }
 const b64utf = s => { const b=new TextEncoder().encode(s); let r=''; for(let i=0;i<b.length;i+=32768) r+=String.fromCharCode.apply(null,b.subarray(i,i+32768)); return btoa(r); };
 async function gh(path, opt={}, c=bk()){
-  const r=await fetch(`https://api.github.com/repos/${c.repo}${path}`,{cache:'no-store',...opt,headers:{Authorization:'Bearer '+c.token,Accept:opt.accept||'application/vnd.github+json'}});
-  if(!r.ok){ const e=new Error(r.status===401?'Token neplatí nebo vypršel':r.status===403||r.status===404?'Repo neexistuje nebo na něj token nemá právo':'GitHub vrátil chybu '+r.status); e.status=r.status; throw e; }
+  const {tag,accept,...o}=opt;
+  let r; try{ r=await fetch(`${SY_API}/repos/${c.repo}${path}`,{cache:'no-store',...o,headers:{Authorization:'Bearer '+c.token,Accept:accept||'application/vnd.github+json',...(tag?{'If-None-Match':tag}:{})}}); }
+  catch(e){ throw new Error('GitHub není dostupný'); }
+  if(!r.ok && ![304,404,409,422].includes(r.status)) throw new Error(r.status===401?'Klíč neplatí nebo vypršel':r.status===403?'Klíč nemá právo zapisovat (Contents: Read and write)':'GitHub vrátil chybu '+r.status);
   return r;
 }
-const BKF='/contents/mezo-zaloha.json';
-async function ghMeta(){ const l=await (await gh('/contents/')).json().catch(()=>[]); return Array.isArray(l)?l.find(f=>f.name==='mezo-zaloha.json'):null; }
-let bkBusy=false, bkTimer=0;
-async function bkPush(force){
-  const b=bk(); if(!b.token || bkBusy || !navigator.onLine) return;
-  const n=ownN(db); if(!force && (!b.dirty || (b.n && n<b.n*.7))) return;   // a wiped device must not replace a good backup
-  bkBusy=true;
-  try{
-    let cur=null; try{ cur=await ghMeta(); }catch(e){ if(e.status!==404) throw e; const repo=await (await gh('')).json(); if(!repo.private) throw new Error('Repo musí být soukromé'); }
-    const stamp=bk().dirty;
-    await gh(BKF,{method:'PUT',body:JSON.stringify({message:'Záloha '+today(),content:b64utf(JSON.stringify(db)),...(cur?{sha:cur.sha}:{})})});
-    bkSet({at:Date.now(), auto:Date.now(), n, err:null, ...(bk().dirty===stamp?{dirty:0}:{})}); if(force){ toast('Zálohováno na GitHub'); }
-  }catch(e){ bkSet({err:e.message}); if(force) alert('Záloha selhala: '+e.message); }
-  bkBusy=false; if(location.hash==='#nastaveni' && !$('#scrim')) route();
+/* ---------- Sync between devices through a private GitHub repo ----------
+   Every device keeps its whole diary and the last version both sides agreed on (the base). A round
+   downloads the repo's version, merges it with this device's against the base and uploads the result.
+   Two files, so ticking a set does not upload the whole exercise database. */
+const PARTS = {program:['exercises','templates','gymTypes'], denik:['sessions','checkins','settings']};
+const SY_API = ['localhost','127.0.0.1'].includes(location.hostname) && window.MEZO_TEST_API || 'https://api.github.com';
+const clone = x => x===undefined ? undefined : JSON.parse(JSON.stringify(x));
+const isObj = x => x!==null && typeof x==='object' && !Array.isArray(x);
+function same(a,b){
+  if(a===b) return true;
+  if(Array.isArray(a)) return Array.isArray(b) && a.length===b.length && a.every((x,i)=>same(x,b[i]));
+  if(!isObj(a) || !isObj(b)) return false;
+  const k=Object.keys(a).filter(x=>a[x]!==undefined), l=Object.keys(b).filter(x=>b[x]!==undefined);
+  return k.length===l.length && k.every(x=>same(a[x],b[x]));
 }
-function bkTouch(){ if(!bk().token) return; if(!bk().dirty || bkBusy) bkSet({dirty:Date.now()}); clearTimeout(bkTimer); bkTimer=setTimeout(bkPush,20000); }
-window.addEventListener('online',()=>bkPush());
-document.addEventListener('visibilitychange',()=>bkPush());
+// Three-way merge: what only one side changed wins; a change beats a deletion; for the rest `mine` decides.
+function merge3(b,l,r,mine){
+  if(same(l,r) || same(b,r)) return l;
+  if(same(b,l)) return r;
+  if(l===undefined) return r;
+  if(r===undefined) return l;
+  if(isObj(l) && isObj(r)){
+    const o={}; for(const k of new Set([...Object.keys(r),...Object.keys(l)])){ const v=merge3(isObj(b)?b[k]:undefined,l[k],r[k],mine); if(v!==undefined) o[k]=v; }
+    return o;
+  }
+  const lines = (x,y) => Array.isArray(x) && Array.isArray(y) && x.length===y.length && x.every((v,i)=>isObj(v)&&isObj(y[i])&&v.ex===y[i].ex&&v.id===y[i].id);
+  if(lines(l,r)) return l.map((v,i)=>merge3(lines(b,l)?b[i]:undefined,v,r[i],mine));
+  return mine ? l : r;
+}
+function mergeList(b,l,r){
+  const m=a=>new Map((a||[]).map(x=>[x.id,x])), B=m(b), L=m(l), R=m(r), out=[];
+  for(const id of new Set([...R.keys(),...L.keys()])){
+    const x=L.get(id), y=R.get(id), v=merge3(B.get(id),x,y,(x?.updated||0)>(y?.updated||0)); if(v!==undefined) out.push(v);
+  }
+  return out;
+}
+function mergePart(p,b,l,r){
+  const o={}; for(const k of PARTS[p]) o[k] = k==='checkins'||k==='settings' ? merge3(b?.[k],l[k]||{},r[k]||{},false) : mergeList(b?.[k],l[k],r[k]);
+  return o;
+}
+// A device that lost most of its data must not delete it elsewhere: it joins as if for the first time.
+const lostData = (p,b,x) => { const k=PARTS[p][0]==='exercises'?'exercises':'sessions', n=b?.[k]?.length||0; return n>=5 && (x[k]||[]).length<n/2; };
+// First link: sample exercises and programs that only one side still has were replaced on the other.
+function dropSeeds(o,l,r,sessions){
+  const used=new Set([...sessions.flatMap(s=>(s.gym||[]).map(e=>e.ex)), ...o.templates.filter(t=>t.edited).flatMap(t=>t.items.map(i=>i.ex))]);
+  const cut=(k,seeds,keep)=>{ const S=new Set(seeds.map(x=>x.id)), L=new Set(l[k].map(x=>x.id)), R=new Set(r[k].map(x=>x.id)); o[k]=o[k].filter(x=>!S.has(x.id)||keep(x)||(L.has(x.id)&&R.has(x.id))); };
+  cut('exercises',seedExercises(),e=>used.has(e.id)); cut('templates',seedTemplates(),t=>t.edited);
+}
+const sameList = (a,b) => a.length===b.length && (m=>a.every(x=>m.has(x.id)&&same(x,m.get(x.id))))(new Map(b.map(x=>[x.id,x])));
+const samePart = (p,a,b) => PARTS[p].every(k=>Array.isArray(a[k]) ? sameList(a[k],b[k]||[]) : same(a[k]||{},b[k]||{}));
+
+const syBase = p => { try{ return JSON.parse(localStorage.getItem('mezo-base-'+p)); }catch(e){ return null; } };
+const syReset = () => { for(const p in PARTS) localStorage.removeItem('mezo-base-'+p); };
+let syBusy=false, syTimer=0, syList=null, syTag=null, syWait=false;
+async function syFiles(){
+  const r=await gh('/contents/',{tag:syTag});
+  if(r.status===304) return syList;
+  if(r.status===404){ const repo=await (await gh('')).json(); if(!repo.private) throw new Error('Repo musí být soukromé'); return {}; }   // empty repo
+  const l=await r.json(); syTag=r.headers.get('ETag'); syList={};
+  for(const f of l) syList[f.name]=f.sha; return syList;
+}
+async function syGet(p,sha){
+  const d=await (await gh('/git/blobs/'+sha,{accept:'application/vnd.github.raw+json'})).json();
+  if(d.kind!=='mezo-'+p || !PARTS[p].every(k=>k==='checkins'||k==='settings'?isObj(d.data?.[k]):Array.isArray(d.data?.[k]))) throw new Error('Soubor '+p+'.json na GitHubu je poškozený');
+  return d.data;
+}
+const syOpenId = () => /^#(trenink|cviceni)\//.test(location.hash) ? state.draft?.id : null;
+function syLocked(next){   // the open workout or dialog must not change under the hands
+  if($('#scrim')) return true; const id=syOpenId(); if(!id) return false;
+  return !same(db.sessions.find(s=>s.id===id), next.sessions.find(s=>s.id===id));
+}
+function syRender(){
+  if($('#scrim') || document.activeElement?.matches('input,textarea,select')) return;
+  const h=location.hash||'#dnes'; if(!/^#(dnes|kalendar|nastaveni|posilovna\/(cviky|sablony)$)/.test(h)) return;
+  const y=scrollY; route(); scrollTo(0,y);
+}
+async function syRound(){
+  for(let n=0;n<6;n++){
+    const files=await syFiles(), meta=bk().files||{}, base={}, remote={}, sha={};
+    for(const p in PARTS){
+      const m=meta[p], has=m&&(base[p]=syBase(p)); let s=files[p+'.json'];
+      if(has && (!s || m.seen?.includes(s))) s=m.sha;      // GitHub's listing can lag behind the last upload
+      if(m && !has) base[p]=null;
+      sha[p]=s; remote[p] = !s ? null : has&&s===m.sha ? base[p] : await syGet(p,s);
+    }
+    // Nothing below waits until the merged data are stored, so no tap can get lost in between.
+    adoptStored();
+    const local=clone(db), next={}, changed=[], stamp=bk().dirty||0;
+    for(const p in PARTS) if(remote[p] && (lostData(p,base[p],local)||lostData(p,base[p],remote[p]))) base[p]=null;
+    for(const p in PARTS) next[p] = remote[p] ? mergePart(p,base[p],local,remote[p]) : Object.fromEntries(PARTS[p].map(k=>[k,local[k]||(k==='checkins'||k==='settings'?{}:[])]));
+    if(remote.program && !base.program) dropSeeds(next.program,local,remote.program,next.denik.sessions);
+    for(const p in PARTS) if(!samePart(p,next[p],local)) changed.push(p);
+    if(changed.length){
+      if(syLocked(next.denik)){ syWait=true; return; }
+      for(const p of changed) for(const k of PARTS[p]) db[k]=Array.isArray(next[p][k]) ? next[p][k].map((x,_,__,m=syById(k))=>{ const o=m.get(x.id); return o&&same(o,x)?o:x; }) : next[p][k];
+      migrate(db); storeDb(); syRender();
+    }
+    syWait=false; let clash=false;
+    for(const p in PARTS){
+      const text=JSON.stringify(next[p]); let s=sha[p], up=!remote[p]||!samePart(p,next[p],remote[p]);
+      if(up){
+        const r=await gh('/contents/'+p+'.json',{method:'PUT',body:JSON.stringify({message:`${p==='denik'?'Deník':'Program'} ${today()}`,content:b64utf(`{"kind":"mezo-${p}","rev":"${uid()}","data":${text}}`),...(s?{sha:s}:{})})});
+        if(r.status===409||r.status===422||r.status===404){ clash=true; break; }     // the other device was faster
+        s=(await r.json()).content.sha;
+      }
+      const m=(bk().files||{})[p];
+      localStorage.setItem('mezo-base-'+p,text);
+      if(!m || m.sha!==s) bkSet({files:{...bk().files,[p]:{sha:s,seen:[...(m?.seen||[]),...(m&&m.sha!==s?[m.sha]:[])].slice(-30)}}});
+    }
+    if(!clash){ bkSet({at:Date.now(), err:null, ...((bk().dirty||0)===stamp?{dirty:0}:{})}); return; }
+    syTag=null; if(n===3) syForget();
+    await new Promise(f=>setTimeout(f,500*(n+1)));
+  }
+  throw new Error('GitHub teď změny nepřijal, zkusím to znovu');
+}
+const syById = (k,m=syById) => (m.c===db[k]&&m.k===k) ? m.v : (m.c=db[k], m.k=k, m.v=new Map((db[k]||[]).map(x=>[x.id,x])));
+function syForget(){ const f={}; bkSet({files:f}); syReset(); }     // the files were deleted on GitHub: join again
+async function sync(force){
+  clearTimeout(syTimer); const b=bk();
+  if(!b.token || syBusy) return; if(!navigator.onLine){ if(force) toast('Teď jsi offline, změny se odešlou později'); return; }
+  syBusy=true; const was=b.err||null; if(force) syLabel();
+  const run=async()=>{ try{ await syRound(); if(force) toast(syWait?'Dokončí se po zavření tréninku':'Synchronizováno'); }catch(e){ if(e.name==='QuotaExceededError') e.message='V zařízení došlo místo'; if(bk().token) bkSet({err:e.message}); if(force) alert('Synchronizace selhala: '+e.message); } };
+  if(navigator.locks) await navigator.locks.request('mezo-sync',{ifAvailable:true},l=>l&&run()); else await run();   // one tab at a time
+  syBusy=false; if((bk().err||null)!==was) syRender(); syLabel(); syPlan();
+}
+function syPlan(ms){ clearTimeout(syTimer); const b=bk(); if(b.token && (!document.hidden || b.dirty)) syTimer=setTimeout(sync, ms ?? (b.err?30000:b.dirty?8000:15000)); }
+function bkTouch(){ if(!bk().token) return; bkSet({dirty:Date.now()}); syPlan(8000); syLabel(); }
+window.addEventListener('online',()=>sync());
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden || bk().dirty) sync(); });
+window.addEventListener('hashchange',()=>{ if(syWait) sync(); });
+window.addEventListener('storage',e=>{ if(e.key===KEY && adoptStored()) syRender(); });   // another tab of the app
+function syText(){
+  const b=bk(); if(syBusy) return 'Synchronizuji…'; if(b.err) return b.err; if(!navigator.onLine) return 'Offline, změny počkají';
+  if(syWait) return 'Změny z druhého zařízení počkají na zavření tréninku'; if(b.dirty) return 'Změny čekají na odeslání';
+  return b.at ? `Aktuální, naposledy ${new Date(b.at).toDateString()===new Date().toDateString()?'v '+new Date(b.at).toLocaleTimeString('cs-CZ',{hour:'numeric',minute:'2-digit'}):bkAgo(b.at)}` : 'Čeká na první synchronizaci';
+}
+function syLabel(){ const el=$('#sytext'); if(el) el.textContent=syText(); }
+const TOKEN_URL='https://github.com/settings/personal-access-tokens/new';
 function bkConnect(){
-  openSheet(`<h2 style="margin-top:0">Automatická záloha</h2>
-    <ol class="small" style="padding-left:20px;margin:0 0 12px"><li>Na GitHubu založ <b>soukromé</b> repo, třeba <span class="mono">mezo-zaloha</span>.</li><li>Settings → Developer settings → Fine-grained tokens: přístup jen k tomuto repu, oprávnění <b>Contents: Read and write</b>.</li><li>Token vlož sem. Zůstane jen v tomhle zařízení.</li></ol>
-    <label class="f">Repo</label><input class="i" id="bkr" value="${esc(bk().repo||'adamstocek/mezo-zaloha')}" autocapitalize="off" autocomplete="off">
-    <label class="f" style="margin-top:10px">Token</label><input class="i" id="bkt" type="password" autocomplete="off">
-    <button class="btn primary block" style="margin-top:14px" onclick="bkSave()">Zapnout</button>`);
+  openSheet(`<h2 style="margin-top:0">Propojit zařízení</h2>
+    <ol class="small" style="padding-left:20px;margin:0 0 12px"><li><a href="${TOKEN_URL}" target="_blank" rel="noopener">Vytvoř klíč na GitHubu</a>: Only select repositories → <span class="mono">mezo-data</span>, Permissions → Contents → <b>Read and write</b>, platnost třeba rok.</li><li>Vlož ho sem a pak stejně na druhém zařízení. Klíč funguje jako heslo, nikomu ho neposílej.</li></ol>
+    <label class="f">Repo</label><input class="i" id="bkr" value="${esc(bk().repo||'adamstocek/mezo-data')}" autocapitalize="off" autocorrect="off" autocomplete="off">
+    <label class="f" style="margin-top:10px">Klíč</label><input class="i" id="bkt" type="password" autocomplete="off">
+    <button class="btn primary block" style="margin-top:14px" onclick="bkSave()">Propojit</button>
+    <div class="small muted" style="margin-top:10px">Tréninky z obou zařízení se spojí, nic se nepřepíše.</div>`);
 }
 async function bkSave(){
-  const c={repo:$('#bkr').value.trim(), token:$('#bkt').value.trim()}; if(!/^[\w.-]+\/[\w.-]+$/.test(c.repo)||!c.token) return toast('Vyplň repo a token');
+  const c={repo:$('#bkr').value.trim(), token:$('#bkt').value.trim()}; if(!/^[\w.-]+\/[\w.-]+$/.test(c.repo)||!c.token) return toast('Vyplň repo a klíč');
   try{
-    const repo=await (await gh('',{},c)).json(); if(!repo.private) throw new Error('Repo musí být soukromé, jinak by záznamy viděl každý.');
-    bkSet({...c, err:null, n:0, dirty:Date.now()}); closeSheet();
-    const old=await ghMeta().catch(e=>{ if(e.status===404) return null; throw e; });
-    if(old && confirm('Na GitHubu už záloha je. Obnovit ji do tohoto zařízení?\n\nZrušit = nahradit ji současnými daty.')) return bkRestore();
-    await bkPush(true);
-  }catch(e){ bkSet({err:e.message}); alert('Nepovedlo se: '+e.message); }
-  route();
+    const r=await gh('',{},c); if(r.status===404) throw new Error('Repo neexistuje, nebo na něj klíč nemá právo');
+    if(!(await r.json()).private) throw new Error('Repo musí být soukromé, jinak by záznamy viděl každý.');
+  }catch(e){ return alert('Nepovedlo se: '+e.message); }
+  syReset(); syTag=null; bkSet({...c, err:null, files:{}, dirty:Date.now()}); closeSheet(); await sync(true); route();
 }
-async function bkRestore(){
-  try{
-    const d=await (await gh(BKF,{accept:'application/vnd.github.raw+json'})).json(); if(!d.sessions) throw new Error('Soubor není záloha.');
-    if(!confirm(`Nahradit data v zařízení zálohou (${d.sessions.length} tréninků)?`)) return;
-    db=migrate(d); save(); bkSet({n:ownN(db),dirty:0}); clearTimeout(bkTimer); toast('Obnoveno'); route();
-  }catch(e){ alert('Obnova selhala: '+e.message); }
-}
-function bkOff(){ if(!confirm('Vypnout automatickou zálohu? Soubor na GitHubu zůstane.')) return; const at=bk().at; localStorage.removeItem(BK); bkSet({at}); route(); }
+function syOff(){ const at=bk().at; clearTimeout(syTimer); localStorage.removeItem(BK); syReset(); syTag=null; syWait=false; if(at) bkSet({at}); }
+function bkOff(){ if(!confirm('Odpojit tohle zařízení? Data v něm i na GitHubu zůstanou.')) return; syOff(); route(); }
 function bkCard(){
   const b=bk();
-  return `<h2>Záloha</h2><div class="card stack"><div class="small muted">${b.at?`Poslední záloha ${bkAgo(b.at)}.`:'Zatím bez zálohy.'} Záznamy jsou jinak jen v tomhle zařízení.</div>
-    ${b.token?`<div class="row"><span class="dot" style="background:${b.err?'var(--bad)':'var(--accent)'};width:12px;height:12px"></span><span class="grow small"><b>Automaticky na GitHub</b> · ${esc(b.repo)}${b.err?`<br>${esc(b.err)}`:''}</span></div>
-      <div class="row wrap" style="gap:8px"><button class="btn sm" onclick="bkPush(true)">Zálohovat teď</button><button class="btn sm" onclick="bkRestore()">Obnovit</button><button class="btn sm ghost" onclick="bkOff()">Vypnout</button></div>`
-    :`<button class="btn" style="align-self:flex-start" onclick="bkConnect()">Zapnout automatickou zálohu</button>`}
+  return `<h2>Synchronizace a záloha</h2><div class="card stack">
+    ${b.token?`<div class="row"><span class="dot" style="background:${b.err?'var(--bad)':'var(--accent)'};width:12px;height:12px;flex:none"></span><span class="grow small"><b>Propojeno</b> · ${esc(b.repo)}<br><span id="sytext">${esc(syText())}</span></span></div>
+      <div class="row wrap" style="gap:8px"><button class="btn sm" onclick="sync(true)">Synchronizovat teď</button>${b.err?'<button class="btn sm" onclick="bkConnect()">Nový klíč</button>':''}<button class="btn sm ghost" onclick="bkOff()">Odpojit</button></div>`
+    :`<div class="small muted">Záznamy jsou jen v tomhle zařízení. ${b.at?`Poslední záloha ${bkAgo(b.at)}.`:'Zatím bez zálohy.'}</div><button class="btn accent" style="align-self:flex-start" onclick="bkConnect()">Propojit Mac a telefon</button>`}
     <div class="row wrap" style="gap:8px"><button class="btn" onclick="shareBackup()">Uložit zálohu do souboru</button><label class="btn">Obnovit ze souboru<input type="file" accept="application/json,.json" style="display:none" onchange="restoreBackup(this.files[0])"></label></div></div>`;
 }
 
@@ -1514,6 +1634,7 @@ function viewToday(){
 
     ${db.settings.imported?'':`<div class="card" style="margin-top:14px;border-left:6px solid var(--accent)"><b>Program trenérky</b><div class="small muted" style="margin:4px 0 10px">Je zamčený. Vlož odkaz s klíčem, který máš. Tvoje záznamy zůstanou.</div><button class="btn accent sm" onclick="loadProgram()">Odemknout program</button></div>`}
     ${ckCard()}
+    ${bk().token&&bk().err&&/Klíč|Repo/.test(bk().err)?`<div class="card row" style="margin-top:10px;padding:10px 14px"><div class="grow"><b>Synchronizace stojí</b><div class="small muted">${esc(bk().err)}</div></div><button class="btn sm" onclick="go('nastaveni')">Opravit</button></div>`:''}
     ${bkDue()?`<div class="card row" style="margin-top:10px;padding:10px 14px"><div class="grow"><b>Čas na zálohu</b><div class="small muted">${bk().at?'Poslední '+bkAgo(bk().at)+'.':'Zatím žádná.'}</div></div><button class="btn sm" onclick="shareBackup()">Zálohovat</button></div>`:''}
     <h2>Dnešní plán <button class="btn sm" onclick="openAdd(today())">+ Přidat</button></h2>
     <div class="stack">${todays.length? todays.map(s=>sessCard(s)).join('') : `<div class="empty">Na dnešek nic. <a href="#posilovna">Sestavit posilovnu</a> nebo přidat trénink tlačítkem +.</div>`}</div>
@@ -2349,7 +2470,7 @@ function viewSettings(){
       ${db.settings.imported?`<div class="small muted">Program naimportován ${fmtDay(db.settings.imported.at)} (${db.settings.imported.sessions} posiloven).</div>`:''}
       <button class="btn danger sm" onclick="wipe()" style="align-self:flex-start">Smazat všechna data</button>
     </div>
-    <div class="small muted mono" style="margin-top:20px">${APP_NAME} · tréninkový deník · verze 0.4</div>`;
+    <div class="small muted mono" style="margin-top:20px">${APP_NAME} · tréninkový deník · verze 0.5</div>`;
 }
 function downloadBackup(){
   const blob = new Blob([JSON.stringify(db,null,1)],{type:'application/json'});
@@ -2361,7 +2482,7 @@ function restoreBackup(file){
   file.text().then(txt=>{
     const d = JSON.parse(txt);
     if(!d.sessions) throw new Error('Soubor není záloha deníku.');
-    if(!confirm(`Nahradit současná data zálohou (${d.sessions.length} tréninků)?`)) return;
+    if(!confirm(`Nahradit současná data zálohou (${d.sessions.length} tréninků)?${bk().token?' Změna se pošle i do druhého zařízení.':''}`)) return;
     db = migrate(d); save(); toast('Obnoveno'); route();
   }).catch(e=>alert('Obnova selhala: '+e.message));
 }
@@ -2423,12 +2544,12 @@ function applyImport(d){
   save();
 }
 function wipe(){
-  if(!confirm('Opravdu smazat všechna data? Nejde to vrátit.')) return;
-  db = freshDB(); save(); toast('Smazáno'); go('dnes');
+  if(!confirm(bk().token?'Smazat všechna data v tomhle zařízení a odpojit ho? Na GitHubu a v druhém zařízení zůstanou.':'Opravdu smazat všechna data? Nejde to vrátit.')) return;
+  syOff(); db = freshDB(); save(); toast('Smazáno'); go('dnes');
 }
 
 route();
-bkPush();
+sync();
 </script>
 <script>
 if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js').catch(()=>{});
